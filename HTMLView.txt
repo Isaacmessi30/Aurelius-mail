@@ -1,0 +1,164 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+/// Renders an HTML email inside a scroll-disabled WKWebView that reports its
+/// own content height, so it can live inside a SwiftUI ScrollView.
+///
+/// JavaScript is disabled, the data store is non-persistent, and any link or
+/// form navigation is cancelled — links open in the system browser instead.
+struct HTMLWebView: UIViewRepresentable {
+    let html: String
+    @Binding var height: CGFloat
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(height: $height)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.allowsLinkPreview = false
+        context.coordinator.startObserving(webView)
+        return webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.height = $height
+        guard context.coordinator.loadedHTML != html else { return }
+        context.coordinator.loadedHTML = html
+        webView.loadHTMLString(HTMLWebView.document(for: html), baseURL: nil)
+    }
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+    }
+
+    // MARK: - Document wrapper
+
+    private static let injectedHead = """
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+    <style>
+      :root { color-scheme: dark; }
+      html { background: transparent; }
+      body {
+        margin: 0; padding: 0;
+        background-color: transparent;
+        font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+        font-size: 16px;
+        line-height: 1.55;
+        color: #ECE7DE;
+        -webkit-text-size-adjust: 100%;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+      a { color: #E9B769; }
+      img, video, iframe { max-width: 100% !important; height: auto !important; }
+      table { max-width: 100% !important; }
+      pre, code { white-space: pre-wrap; word-break: break-word; }
+      blockquote {
+        margin: 12px 0; padding-left: 12px;
+        border-left: 3px solid #4C453A; color: #CFC7BA;
+      }
+    </style>
+    """
+
+    static func document(for rawHTML: String) -> String {
+        let trimmed = rawHTML.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "<!doctype html><html><head>\(injectedHead)</head><body></body></html>"
+        }
+
+        var document = trimmed
+        if let headRange = document.range(of: "<head", options: .caseInsensitive) {
+            if let close = document.range(of: ">", range: headRange.lowerBound..<document.endIndex) {
+                document.insert(contentsOf: injectedHead, at: close.upperBound)
+                return document
+            }
+        }
+        if let htmlRange = document.range(of: "<html", options: .caseInsensitive),
+           let close = document.range(of: ">", range: htmlRange.lowerBound..<document.endIndex) {
+            document.insert(contentsOf: "<head>\(injectedHead)</head>", at: close.upperBound)
+            return document
+        }
+        return "<!doctype html><html><head>\(injectedHead)</head><body>\(trimmed)</body></html>"
+    }
+
+    // MARK: - Coordinator
+
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var height: Binding<CGFloat>
+        var loadedHTML: String?
+        private var observation: NSKeyValueObservation?
+
+        init(height: Binding<CGFloat>) {
+            self.height = height
+        }
+
+        func startObserving(_ webView: WKWebView) {
+            observation = webView.scrollView.observe(\.contentSize, options: [.new]) { [weak self] scrollView, _ in
+                let newHeight = scrollView.contentSize.height
+                guard newHeight > 0, let self else { return }
+                let apply = {
+                    if abs(self.height.wrappedValue - newHeight) > 1 {
+                        self.height.wrappedValue = newHeight
+                    }
+                }
+                if Thread.isMainThread {
+                    apply()
+                } else {
+                    DispatchQueue.main.async(execute: apply)
+                }
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .linkActivated,
+               let url = navigationAction.request.url {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            if let url = navigationAction.request.url {
+                if url.scheme == "about" {
+                    decisionHandler(.allow)
+                } else {
+                    decisionHandler(.cancel)
+                }
+            } else {
+                decisionHandler(.allow)
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                UIApplication.shared.open(url)
+            }
+            return nil
+        }
+
+        deinit {
+            observation?.invalidate()
+        }
+    }
+}

@@ -1,0 +1,32 @@
+import SwiftUI
+
+struct ContentView: View {
+    @Environment(InboxViewModel.self) private var inbox
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        TabView {
+            Tab("Inbox", systemImage: "tray.full.fill") {
+                NavigationStack {
+                    HomeView()
+                }
+            }
+            Tab("Settings", systemImage: "gearshape.fill") {
+                NavigationStack {
+                    SettingsView()
+                }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active:
+                inbox.startPolling()
+                Task { await inbox.refresh(silent: true) }
+            case .inactive, .background:
+                inbox.stopPolling()
+            @unknown default:
+                break
+            }
+        }
+    }
+}

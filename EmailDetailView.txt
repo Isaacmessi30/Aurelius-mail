@@ -1,0 +1,288 @@
+import SwiftUI
+
+struct EmailDetailView: View {
+    @Environment(InboxViewModel.self) private var inbox
+    @Environment(\.openURL) private var openURL
+
+    @State private var message: MailMessage
+    @State private var mode: RenderMode
+    @State private var webHeight: CGFloat = 60
+    @State private var isLoadingFull = false
+    @State private var copyTick = 0
+
+    enum RenderMode: String, CaseIterable {
+        case html = "HTML"
+        case text = "Text"
+    }
+
+    init(message: MailMessage) {
+        _message = State(initialValue: message)
+        _mode = State(initialValue: message.hasHTML ? .html : .text)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                headerCard
+                if let code = verificationCode {
+                    codeCard(code)
+                }
+                if let link = verificationLink {
+                    linkCard(link)
+                }
+                bodyCard
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 40)
+        }
+        .background(Color(uiColor: .systemBackground))
+        .scrollIndicators(.hidden)
+        .navigationTitle("Message")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { toolbarContent }
+        .task { await loadFullMessage() }
+        .sensoryFeedback(.success, trigger: copyTick)
+    }
+
+    // MARK: - Header
+
+    private var headerCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(message.displaySubject)
+                .font(.title3.weight(.semibold))
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 12) {
+                AvatarView(name: message.senderName)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(message.senderName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(message.senderEmail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                if let date = message.receivedAt {
+                    Text(date, format: .dateTime.month(.abbreviated).day().hour().minute())
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 1)
+
+            HStack(spacing: 6) {
+                Text("To")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(message.to.isEmpty ? (inbox.address ?? "—") : message.to)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Button {
+                    copy(message.to.isEmpty ? (inbox.address ?? "") : message.to)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Copy recipient address")
+
+                if isLoadingFull {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(radius: 22)
+    }
+
+    // MARK: - Verification
+
+    private var verificationCode: String? {
+        if let code = message.verifyCode, !code.isEmpty { return code }
+        return inbox.latestCode
+    }
+
+    private var verificationLink: String? {
+        if let link = message.verifyLink, !link.isEmpty { return link }
+        return inbox.latestLink
+    }
+
+    private func codeCard(_ code: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Verification code", systemImage: "number.square.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+
+            HStack(spacing: 12) {
+                Text(code)
+                    .font(.system(.title2, design: .monospaced).weight(.bold))
+                    .tracking(2)
+                    .textSelection(.enabled)
+                Spacer(minLength: 0)
+                Button {
+                    copy(code)
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.glass)
+                .accessibilityLabel("Copy verification code")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.accent.opacity(0.10), in: .rect(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(Theme.accent.opacity(0.28), lineWidth: 1)
+        }
+    }
+
+    private func linkCard(_ link: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Verification link", systemImage: "link")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+
+            Text(link)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+
+            HStack(spacing: 10) {
+                Button {
+                    if let url = URL(string: link) {
+                        openURL(url)
+                    }
+                } label: {
+                    Label("Open", systemImage: "safari")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.glassProminent)
+
+                Button {
+                    copy(link)
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.glass)
+                .accessibilityLabel("Copy verification link")
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(radius: 20)
+    }
+
+    // MARK: - Body
+
+    private var bodyCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("MESSAGE")
+                    .font(.caption2.weight(.semibold))
+                    .tracking(1.4)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if message.hasHTML && !message.plainText.isEmpty {
+                    Picker("Format", selection: $mode) {
+                        ForEach(RenderMode.allCases, id: \.self) { option in
+                            Text(option.rawValue).tag(option)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 128)
+                }
+            }
+
+            if mode == .html && message.hasHTML {
+                HTMLWebView(html: message.html, height: $webHeight)
+                    .frame(height: max(webHeight, 60))
+            } else {
+                Text(displayText)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(radius: 22)
+    }
+
+    private var displayText: String {
+        let plain = message.fallbackText
+        if plain.isEmpty {
+            return "This message has no readable content."
+        }
+        return plain
+    }
+
+    // MARK: - Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Button("Copy message", systemImage: "doc.on.doc") {
+                    copy(message.shareText)
+                }
+                Button("Copy sender", systemImage: "person.crop.circle") {
+                    copy(message.senderEmail)
+                }
+                Button("Copy my address", systemImage: "at") {
+                    copy(message.to.isEmpty ? (inbox.address ?? "") : message.to)
+                }
+                if let link = verificationLink, let url = URL(string: link), UIApplication.shared.canOpenURL(url) {
+                    Link(destination: url) {
+                        Label("Open verification link", systemImage: "safari")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .accessibilityLabel("Message actions")
+        }
+    }
+
+    // MARK: - Actions
+
+    private func copy(_ text: String) {
+        if Clipboard.copy(text) {
+            copyTick += 1
+        }
+    }
+
+    private func loadFullMessage() async {
+        guard !isLoadingFull, let address = inbox.address else { return }
+        isLoadingFull = true
+        defer { isLoadingFull = false }
+        guard let full = try? await MailAPI.shared.message(id: message.id, email: address) else {
+            return
+        }
+        message = full
+        webHeight = 60
+        if full.hasHTML {
+            mode = .html
+        }
+    }
+}

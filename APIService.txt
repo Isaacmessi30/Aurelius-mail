@@ -1,0 +1,203 @@
+import Foundation
+
+enum APIError: LocalizedError {
+    case invalidURL
+    case badStatus(Int)
+    case backend(String)
+    case transport
+    case malformed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "The request couldn't be built."
+        case .badStatus(let code):
+            return "The mail server answered with HTTP \(code)."
+        case .backend(let message):
+            return message
+        case .transport:
+            return "Can't reach the mail server. Check your connection and try again."
+        case .malformed:
+            return "The mail server sent a response the app didn't understand."
+        }
+    }
+}
+
+struct GeneratedAddress {
+    let email: String
+    let domain: String
+    let expiresIn: Int
+}
+
+/// Thin async wrapper around the Aurelius Mail Cloudflare Worker.
+struct MailAPI {
+    static let host = "mail.aureliushosting.com"
+    static let mailDomain = "aureliushosting.com"
+    static let shared = MailAPI()
+
+    private let session: URLSession
+
+    init() {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 30
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpAdditionalHeaders = ["Accept": "application/json"]
+        session = URLSession(configuration: config)
+    }
+
+    // MARK: - Endpoints
+
+    func generate() async throws -> GeneratedAddress {
+        let data = try await send("GET", path: "/api/generate", query: [:])
+        let response = try decode(GenerateResponse.self, from: data)
+        guard response.success != false, let email = response.email, !email.isEmpty else {
+            throw APIError.backend("The server couldn't create an address.")
+        }
+        return GeneratedAddress(
+            email: email,
+            domain: response.domain ?? MailAPI.mailDomain,
+            expiresIn: response.expiresIn ?? 7200
+        )
+    }
+
+    func messages(for email: String) async throws -> [MailMessage] {
+        let data = try await send("GET", path: "/api/messages", query: ["email": email])
+        let response = try decode(MessagesResponse.self, from: data)
+        guard response.success != false else {
+            throw APIError.backend("The server couldn't load this inbox.")
+        }
+        let list = response.messages ?? []
+        return list.sorted { lhs, rhs in
+            switch (lhs.receivedAt, rhs.receivedAt) {
+            case let (l?, r?): return l > r
+            default: return false
+            }
+        }
+    }
+
+    func message(id: String, email: String) async throws -> MailMessage {
+        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let data = try await send("GET", path: "/api/messages/\(encodedID)", query: ["email": email])
+        let decoder = JSONDecoder()
+        if let single = try? decoder.decode(SingleMessageResponse.self, from: data), let message = single.message {
+            return message
+        }
+        if let list = try? decoder.decode(MessagesResponse.self, from: data), let message = list.messages?.first {
+            return message
+        }
+        if let message = try? decoder.decode(MailMessage.self, from: data) {
+            return message
+        }
+        throw APIError.malformed
+    }
+
+    func verify(email: String) async throws -> VerifyInfo {
+        let data = try await send("GET", path: "/api/verify", query: ["email": email])
+        return try decode(VerifyInfo.self, from: data)
+    }
+
+    @discardableResult
+    func deleteInbox(email: String) async throws -> String {
+        let data = try await send("DELETE", path: "/api/delete", query: ["email": email])
+        let response = try decode(DeleteResponse.self, from: data)
+        guard response.success != false else {
+            throw APIError.backend(response.message ?? "The server couldn't delete this inbox.")
+        }
+        return response.message ?? "Inbox deleted"
+    }
+
+    // MARK: - Networking
+
+    private func send(_ method: String, path: String, query: [String: String]) async throws -> Data {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = MailAPI.host
+        components.percentEncodedPath = path
+        if !query.isEmpty {
+            components.queryItems = query.map { URLQueryItem(name: $0.key, value: $0.value) }
+        }
+        guard let url = components.url else { throw APIError.invalidURL }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw APIError.malformed }
+            guard (200..<300).contains(http.statusCode) else {
+                if let message = MailAPI.backendMessage(from: data) {
+                    throw APIError.backend(message)
+                }
+                throw APIError.badStatus(http.statusCode)
+            }
+            return data
+        } catch let error as APIError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw APIError.transport
+        }
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(type, from: data)
+        } catch {
+            if let message = MailAPI.backendMessage(from: data) {
+                throw APIError.backend(message)
+            }
+            throw APIError.malformed
+        }
+    }
+
+    private static func backendMessage(from data: Data) -> String? {
+        if let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: data) {
+            let text = envelope.message ?? envelope.error
+            if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text
+            }
+        }
+        return nil
+    }
+}
+
+// MARK: - Response envelopes
+
+private struct GenerateResponse: Decodable {
+    let success: Bool?
+    let email: String?
+    let domain: String?
+    let expiresIn: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case success, email, domain
+        case expiresIn = "expires_in"
+    }
+}
+
+private struct MessagesResponse: Decodable {
+    let success: Bool?
+    let email: String?
+    let count: Int?
+    let messages: [MailMessage]?
+}
+
+private struct SingleMessageResponse: Decodable {
+    let success: Bool?
+    let message: MailMessage?
+}
+
+private struct DeleteResponse: Decodable {
+    let success: Bool?
+    let message: String?
+}
+
+private struct ErrorEnvelope: Decodable {
+    let success: Bool?
+    let message: String?
+    let error: String?
+}

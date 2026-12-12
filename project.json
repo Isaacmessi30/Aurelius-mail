@@ -1,0 +1,8 @@
+{
+  "icon" : {
+    "symbol" : "envelope.fill",
+    "tint" : "orange"
+  },
+  "name" : "Aurelius Mail",
+  "template" : "blank"
+}

@@ -1,0 +1,478 @@
+import SwiftUI
+
+struct HomeView: View {
+    @Environment(InboxViewModel.self) private var inbox
+    @State private var confirmingDelete = false
+    @State private var copyTick = 0
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                heroCard
+                if inbox.address != nil, inbox.isExpired {
+                    expiredCard
+                }
+                if let error = inbox.errorMessage {
+                    errorCard(error)
+                }
+                if inbox.address == nil {
+                    howItWorksCard
+                } else {
+                    inboxSection
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 40)
+        }
+        .background(Color(uiColor: .systemBackground))
+        .scrollIndicators(.hidden)
+        .refreshable {
+            await inbox.refresh()
+        }
+        .navigationTitle("Aurelius Mail")
+        .navigationBarTitleDisplayMode(.large)
+        .navigationDestination(for: MailMessage.self) { message in
+            EmailDetailView(message: message)
+        }
+        .toolbar { toolbarContent }
+        .task { await inbox.bootstrap() }
+        .confirmationDialog(
+            "Delete this inbox?",
+            isPresented: $confirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete inbox", role: .destructive) {
+                Task { await inbox.deleteInbox() }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The address and every message in it will be removed. This can't be undone.")
+        }
+        .sensoryFeedback(.success, trigger: copyTick)
+    }
+
+    // MARK: - Hero
+
+    @ViewBuilder
+    private var heroCard: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if let address = inbox.address {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("YOUR TEMP ADDRESS")
+                            .font(.caption2.weight(.semibold))
+                            .tracking(1.4)
+                            .foregroundStyle(.secondary)
+                        Text(address)
+                            .font(.system(.title3, design: .monospaced).weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.5)
+                            .textSelection(.enabled)
+                    }
+                    Spacer(minLength: 0)
+                    InfoBadge(
+                        text: inbox.isExpired ? "Expired" : "Live",
+                        systemImage: inbox.isExpired ? "clock.badge.exclamationmark" : "dot.radiowaves.left.and.right",
+                        tint: inbox.isExpired ? .orange : .green
+                    )
+                }
+
+                HStack(spacing: 6) {
+                    Image(systemName: "clock")
+                    if let expiresAt = inbox.expiresAt {
+                        Text("Expires \(expiresAt, style: .relative)")
+                    } else {
+                        Text("Inboxes last about 2 hours")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+                actionsRow
+            } else {
+                emptyHero
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .glowCardSurface(radius: 24)
+    }
+
+    private var actionsRow: some View {
+        GlassEffectContainer(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    copyAddress()
+                } label: {
+                    Label("Copy address", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.glass)
+                .labelStyle(.iconOnly)
+                .accessibilityLabel("Copy address")
+
+                Button {
+                    Task { await inbox.generateAddress() }
+                } label: {
+                    Label("New address", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(inbox.isGenerating)
+
+                Spacer(minLength: 0)
+
+                Button(role: .destructive) {
+                    confirmingDelete = true
+                } label: {
+                    Label("Delete inbox", systemImage: "trash")
+                }
+                .buttonStyle(.glass)
+                .labelStyle(.iconOnly)
+                .tint(.red)
+                .disabled(inbox.isDeleting)
+                .accessibilityLabel("Delete inbox")
+            }
+        }
+    }
+
+    private var emptyHero: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "envelope.badge.shield.half.filled")
+                    .font(.title2)
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 46, height: 46)
+                    .background(Theme.accent.opacity(0.13), in: .rect(cornerRadius: 14, style: .continuous))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("No inbox yet")
+                        .font(.headline)
+                    Text("One tap and you're ready — no sign-up.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button {
+                Task { await inbox.generateAddress() }
+            } label: {
+                HStack(spacing: 8) {
+                    if inbox.isGenerating {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "sparkles")
+                    }
+                    Text(inbox.isGenerating ? "Generating…" : "Generate address")
+                }
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.glassProminent)
+            .disabled(inbox.isGenerating)
+        }
+    }
+
+    // MARK: - Inbox list
+
+    private var inboxSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Text("INBOX")
+                    .font(.caption2.weight(.semibold))
+                    .tracking(1.4)
+                    .foregroundStyle(.secondary)
+
+                if inbox.messageCount > 0 {
+                    Text("\(inbox.messageCount)")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Theme.accent.opacity(0.15), in: .capsule)
+                }
+
+                Spacer()
+
+                refreshStatus
+            }
+            .padding(.top, 4)
+
+            if inbox.messages.isEmpty {
+                emptyInbox
+            } else {
+                LazyVStack(spacing: 10) {
+                    ForEach(inbox.messages) { message in
+                        NavigationLink(value: message) {
+                            MessageCard(message: message)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var refreshStatus: some View {
+        if inbox.isRefreshing {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Checking")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let last = inbox.lastRefreshed {
+            Text("Updated \(last.formatted(date: .omitted, time: .standard))")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var emptyInbox: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "tray")
+                .font(.system(size: 34, weight: .light))
+                .foregroundStyle(Theme.accent)
+            Text("Waiting for mail")
+                .font(.headline)
+            Text(inbox.autoRefreshEnabled
+                 ? "Anything sent to your address lands here. Checking every \(Int(inbox.refreshInterval))s."
+                 : "Anything sent to your address lands here. Pull down to check.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Check now") {
+                Task { await inbox.refresh() }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(inbox.isRefreshing)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 30)
+        .padding(.horizontal, 16)
+        .cardSurface()
+    }
+
+    private var howItWorksCard: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("HOW IT WORKS")
+                .font(.caption2.weight(.semibold))
+                .tracking(1.4)
+                .foregroundStyle(.secondary)
+            FeatureRow(
+                systemImage: "sparkles",
+                title: "Generate an address",
+                detail: "A random address on aureliushosting.com, made in one tap."
+            )
+            FeatureRow(
+                systemImage: "envelope",
+                title: "Use it anywhere",
+                detail: "Sign-ups, downloads, testing — no password ever needed."
+            )
+            FeatureRow(
+                systemImage: "clock.arrow.circlepath",
+                title: "It clears itself",
+                detail: "Inboxes expire after 2 hours and hold up to 20 messages."
+            )
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface()
+    }
+
+    // MARK: - Banners
+
+    private var expiredCard: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "hourglass")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("This inbox has expired")
+                    .font(.subheadline.weight(.semibold))
+                Text("New mail may no longer arrive. Generate a fresh address.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button("New") {
+                Task { await inbox.generateAddress() }
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.10), in: .rect(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1)
+        }
+    }
+
+    private func errorCard(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "wifi.exclamationmark")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Couldn't reach the mail server")
+                    .font(.subheadline.weight(.semibold))
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Try again") {
+                    Task { await inbox.refresh() }
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            Spacer(minLength: 0)
+            Button {
+                inbox.dismissError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.tertiary)
+                    .padding(4)
+            }
+            .accessibilityLabel("Dismiss error")
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.10), in: .rect(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1)
+        }
+    }
+
+    // MARK: - Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                Task { await inbox.refresh() }
+            } label: {
+                if inbox.isRefreshing {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+            .disabled(inbox.address == nil || inbox.isRefreshing)
+            .accessibilityLabel("Refresh inbox")
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                Button("Generate new address", systemImage: "sparkles") {
+                    Task { await inbox.generateAddress() }
+                }
+                if inbox.address != nil {
+                    Button("Copy address", systemImage: "doc.on.doc") {
+                        copyAddress()
+                    }
+                    Button("Delete inbox", systemImage: "trash", role: .destructive) {
+                        confirmingDelete = true
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .accessibilityLabel("More actions")
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func copyAddress() {
+        guard let address = inbox.address else { return }
+        if Clipboard.copy(address) {
+            copyTick += 1
+        }
+    }
+}
+
+// MARK: - Message row
+
+struct MessageCard: View {
+    let message: MailMessage
+
+    private var code: String? {
+        if let code = message.verifyCode { return code }
+        return nil
+    }
+
+    private var link: String? {
+        message.verifyLink
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                AvatarView(name: message.senderName)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(message.senderName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(message.senderEmail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    Text(message.timestampText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            Text(message.displaySubject)
+                .font(.headline)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+
+            if !message.preview.isEmpty {
+                Text(message.preview)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+
+            if code != nil || link != nil {
+                HStack(spacing: 6) {
+                    if let code {
+                        InfoBadge(text: code, systemImage: "number")
+                    }
+                    if link != nil {
+                        InfoBadge(text: "Link", systemImage: "link")
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(radius: 20)
+        .contentShape(.rect(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+    }
+}

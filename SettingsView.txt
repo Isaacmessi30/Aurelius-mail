@@ -1,0 +1,187 @@
+import SwiftUI
+
+struct SettingsView: View {
+    @Environment(InboxViewModel.self) private var inbox
+    @Environment(\.openURL) private var openURL
+    @State private var confirmingDelete = false
+    @State private var copyTick = 0
+
+    var body: some View {
+        Form {
+            inboxSection
+            refreshSection
+            backendSection
+            aboutSection
+        }
+        .navigationTitle("Settings")
+        .confirmationDialog(
+            "Delete this inbox?",
+            isPresented: $confirmingDelete,
+            titleVisibility: .visible
+        ) {
+            Button("Delete inbox", role: .destructive) {
+                Task { await inbox.deleteInbox() }
+            }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            Text("The address and every message in it will be removed. This can't be undone.")
+        }
+        .sensoryFeedback(.success, trigger: copyTick)
+    }
+
+    // MARK: - Sections
+
+    private var inboxSection: some View {
+        Section {
+            if let address = inbox.address {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Current address")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(address)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+                .padding(.vertical, 2)
+
+                Button("Copy address", systemImage: "doc.on.doc") {
+                    if Clipboard.copy(address) { copyTick += 1 }
+                }
+
+                if let expiresAt = inbox.expiresAt {
+                    LabeledContent("Expires") {
+                        Text(expiresAt, style: .relative)
+                    }
+                }
+
+                if inbox.isExpired {
+                    Label("This inbox has expired", systemImage: "hourglass")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                Text("No inbox yet — generate one from the Inbox tab.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button("Generate new address", systemImage: "sparkles") {
+                Task { await inbox.generateAddress() }
+            }
+            .disabled(inbox.isGenerating)
+
+            Button("Delete inbox", systemImage: "trash", role: .destructive) {
+                confirmingDelete = true
+            }
+            .disabled(inbox.address == nil || inbox.isDeleting)
+        } header: {
+            Text("Inbox")
+        } footer: {
+            Text("Addresses and their mail live on mail.aureliushosting.com for up to 2 hours, then disappear.")
+        }
+    }
+
+    private var refreshSection: some View {
+        Section {
+            Toggle("Auto-refresh", isOn: Binding(
+                get: { inbox.autoRefreshEnabled },
+                set: { inbox.setAutoRefresh($0) }
+            ))
+
+            Picker("Interval", selection: Binding(
+                get: { inbox.refreshInterval },
+                set: { inbox.setRefreshInterval($0) }
+            )) {
+                Text("10 seconds").tag(10.0)
+                Text("15 seconds").tag(15.0)
+                Text("30 seconds").tag(30.0)
+                Text("1 minute").tag(60.0)
+            }
+            .disabled(!inbox.autoRefreshEnabled)
+
+            LabeledContent("Last checked") {
+                if let last = inbox.lastRefreshed {
+                    Text(last.formatted(date: .omitted, time: .standard))
+                } else {
+                    Text("Never")
+                }
+            }
+
+            if inbox.isRefreshing {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Checking for mail…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Refresh")
+        } footer: {
+            Text("Polling stops while the app is in the background and resumes when you return.")
+        }
+    }
+
+    private var backendSection: some View {
+        Section {
+            LabeledContent("API", value: MailAPI.host)
+            LabeledContent("Mail domain", value: MailAPI.mailDomain)
+
+            HStack {
+                Text("Status")
+                Spacer()
+                connectionLabel
+            }
+
+            if let error = inbox.errorMessage {
+                Text(error)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+
+            Button("Open website") {
+                if let url = URL(string: "https://\(MailAPI.host)/") {
+                    openURL(url)
+                }
+            }
+        } header: {
+            Text("Backend")
+        } footer: {
+            Text("Everything runs on your Cloudflare Worker. The app stores nothing except the address itself.")
+        }
+    }
+
+    @ViewBuilder
+    private var connectionLabel: some View {
+        if inbox.lastRefreshed != nil && inbox.errorMessage == nil {
+            Label("Connected", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        } else if inbox.errorMessage != nil {
+            Label("Offline", systemImage: "exclamationmark.circle.fill")
+                .foregroundStyle(.orange)
+        } else {
+            Label("Not checked", systemImage: "circle.dashed")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var aboutSection: some View {
+        Section {
+            LabeledContent("App", value: "Aurelius Mail")
+            LabeledContent("Version", value: appVersion)
+            Text("No accounts, no passwords, no sign-up. Verification codes and links are pulled from the server and never leave your device.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("About")
+        }
+    }
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = info?["CFBundleVersion"] as? String ?? "1"
+        return "\(short) (\(build))"
+    }
+}

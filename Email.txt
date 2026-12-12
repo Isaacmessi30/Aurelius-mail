@@ -1,0 +1,192 @@
+import Foundation
+
+/// A single message as returned by the Worker's `/api/messages` endpoints.
+struct MailMessage: Identifiable, Hashable, Decodable {
+    let id: String
+    let from: String
+    let to: String
+    let subject: String
+    let verifyLink: String?
+    let verifyCode: String?
+    let receivedAt: Date?
+    let receivedAtRaw: String?
+    let text: String
+    let body: String
+    let html: String
+    let raw: String?
+    let rawSnippet: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, from, to, subject, text, body, html, raw
+        case verifyLink = "verify_link"
+        case verifyCode = "verify_code"
+        case receivedAt = "received_at"
+        case rawSnippet = "raw_snippet"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = MailMessage.string(c, .id) ?? UUID().uuidString
+        from = MailMessage.string(c, .from) ?? "Unknown sender"
+        to = MailMessage.string(c, .to) ?? ""
+        subject = MailMessage.string(c, .subject) ?? ""
+        verifyLink = MailMessage.trimmed(MailMessage.string(c, .verifyLink))
+        verifyCode = MailMessage.trimmed(MailMessage.string(c, .verifyCode))
+        let dateString = MailMessage.string(c, .receivedAt)
+        receivedAtRaw = dateString
+        receivedAt = MailMessage.parse(dateString)
+        html = MailMessage.string(c, .html) ?? ""
+        text = MailMessage.string(c, .text) ?? ""
+        body = MailMessage.string(c, .body) ?? ""
+        raw = MailMessage.string(c, .raw)
+        rawSnippet = MailMessage.string(c, .rawSnippet)
+    }
+
+    // MARK: - Lenient decoding helpers
+
+    private static func string(_ c: KeyedDecodingContainer<CodingKeys>, _ key: CodingKeys) -> String? {
+        guard let value = try? c.decodeIfPresent(String.self, forKey: key) else { return nil }
+        return value
+    }
+
+    private static func trimmed(_ value: String?) -> String? {
+        guard let value else { return nil }
+        let t = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    static let fractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    static let plainFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    static func parse(_ value: String?) -> Date? {
+        guard let value, !value.isEmpty else { return nil }
+        return fractionalFormatter.date(from: value) ?? plainFormatter.date(from: value)
+    }
+
+    // MARK: - Display helpers
+
+    var displaySubject: String {
+        let t = subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? "(No subject)" : t
+    }
+
+    var senderName: String {
+        if let angle = from.firstIndex(of: "<") {
+            let name = from[..<angle]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            if !name.isEmpty { return name }
+        }
+        return senderEmail
+    }
+
+    var senderEmail: String {
+        if let open = from.lastIndex(of: "<"), let close = from.lastIndex(of: ">"), open < close {
+            return String(from[from.index(after: open)..<close]).trimmingCharacters(in: .whitespaces)
+        }
+        return from.trimmingCharacters(in: .whitespaces)
+    }
+
+    var hasHTML: Bool {
+        !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var plainText: String {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !t.isEmpty { return t }
+        return body.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Best available plain-text version of the message body.
+    var fallbackText: String {
+        let plain = plainText
+        if !plain.isEmpty { return plain }
+        guard hasHTML else { return rawSnippet ?? "" }
+        var s = html
+        s = s.replacingOccurrences(of: "(?is)<script.*?</script>", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?is)<style.*?</style>", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?is)<br\\s*/?>", with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?is)</(p|div|tr|h[1-6])>", with: "\n\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?is)<[^>]+>", with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: "&nbsp;", with: " ")
+        s = s.replacingOccurrences(of: "&amp;", with: "&")
+        s = s.replacingOccurrences(of: "&lt;", with: "<")
+        s = s.replacingOccurrences(of: "&gt;", with: ">")
+        s = s.replacingOccurrences(of: "&quot;", with: "\"")
+        s = s.replacingOccurrences(of: "&#39;", with: "'")
+        s = s.replacingOccurrences(of: "[ \t]{2,}", with: " ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\n{3,}", with: "\n\n", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Short one-line preview used in the inbox list.
+    var preview: String {
+        let stripHTML = html.replacingOccurrences(of: "(?is)<[^>]+>", with: " ", options: .regularExpression)
+        let source = plainText.isEmpty ? stripHTML : plainText
+        let collapsed = source
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if collapsed.count <= 180 { return collapsed }
+        return String(collapsed.prefix(180)) + "…"
+    }
+
+    var shareText: String {
+        var lines: [String] = []
+        lines.append("From: \(from)")
+        if !to.isEmpty { lines.append("To: \(to)") }
+        lines.append("Subject: \(displaySubject)")
+        if let receivedAt { lines.append("Date: \(receivedAt.formatted(date: .abbreviated, time: .shortened))") }
+        lines.append("")
+        lines.append(fallbackText)
+        return lines.joined(separator: "\n")
+    }
+
+    var timestampText: String {
+        guard let receivedAt else { return "" }
+        if Calendar.current.isDateInToday(receivedAt) {
+            return receivedAt.formatted(date: .omitted, time: .shortened)
+        }
+        if Calendar.current.isDateInYesterday(receivedAt) {
+            return "Yesterday"
+        }
+        if Calendar.current.isDate(receivedAt, equalTo: Date(), toGranularity: .year) {
+            return receivedAt.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return receivedAt.formatted(.dateTime.month(.abbreviated).day().year())
+    }
+}
+
+/// Result of `/api/verify`.
+struct VerifyInfo: Decodable, Equatable {
+    let success: Bool?
+    let status: String?
+    let link: String?
+    let code: String?
+
+    var isReady: Bool {
+        status?.lowercased() == "ready" && (cleanCode != nil || cleanLink != nil)
+    }
+
+    var cleanCode: String? {
+        guard let code else { return nil }
+        let t = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    var cleanLink: String? {
+        guard let link else { return nil }
+        let t = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    static let empty = VerifyInfo(success: nil, status: "pending", link: nil, code: nil)
+}

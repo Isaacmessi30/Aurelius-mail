@@ -1,0 +1,15 @@
+import SwiftUI
+
+@main
+struct AureliusMailApp: App {
+    @State private var inbox = InboxViewModel()
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environment(inbox)
+                .preferredColorScheme(.dark)
+                .tint(Theme.accent)
+        }
+    }
+}

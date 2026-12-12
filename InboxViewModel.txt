@@ -1,0 +1,214 @@
+import Foundation
+import Observation
+import SwiftUI
+
+@MainActor
+@Observable
+final class InboxViewModel {
+    // MARK: - Observable state
+
+    private(set) var address: String?
+    private(set) var messages: [MailMessage] = []
+    private(set) var verification: VerifyInfo?
+    private(set) var isRefreshing = false
+    private(set) var isGenerating = false
+    private(set) var isDeleting = false
+    private(set) var lastRefreshed: Date?
+    private(set) var expiresAt: Date?
+    private(set) var hasLoadedOnce = false
+    private(set) var autoRefreshEnabled: Bool
+    private(set) var refreshInterval: Double
+
+    var errorMessage: String?
+
+    // MARK: - Private
+
+    @ObservationIgnored private let api = MailAPI.shared
+    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
+
+    private enum Keys {
+        static let address = "aurelius.address"
+        static let expiry = "aurelius.expiry"
+        static let autoRefresh = "aurelius.autoRefresh"
+        static let interval = "aurelius.interval"
+    }
+
+    init() {
+        autoRefreshEnabled = defaults.object(forKey: Keys.autoRefresh) as? Bool ?? true
+        let storedInterval = defaults.object(forKey: Keys.interval) as? Double ?? 10
+        refreshInterval = max(5, storedInterval)
+        if let saved = defaults.string(forKey: Keys.address), !saved.isEmpty {
+            address = saved
+            if let stamp = defaults.object(forKey: Keys.expiry) as? Double {
+                expiresAt = Date(timeIntervalSince1970: stamp)
+            }
+        }
+    }
+
+    // MARK: - Derived state
+
+    var isExpired: Bool {
+        guard let expiresAt else { return false }
+        return expiresAt < Date()
+    }
+
+    var messageCount: Int { messages.count }
+
+    var statusText: String {
+        if isRefreshing { return "Checking for mail…" }
+        if let lastRefreshed {
+            return "Updated \(lastRefreshed.formatted(date: .omitted, time: .standard))"
+        }
+        return "Not checked yet"
+    }
+
+    var latestCode: String? {
+        verification?.isReady == true ? verification?.cleanCode : nil
+    }
+
+    var latestLink: String? {
+        verification?.isReady == true ? verification?.cleanLink : nil
+    }
+
+    // MARK: - Lifecycle
+
+    /// Restores the saved inbox and does the first load, once per launch.
+    func bootstrap() async {
+        guard !hasLoadedOnce else { return }
+        hasLoadedOnce = true
+        guard address != nil else { return }
+        await refresh()
+        startPolling()
+    }
+
+    // MARK: - Actions
+
+    func generateAddress() async {
+        guard !isGenerating else { return }
+        isGenerating = true
+        errorMessage = nil
+        defer { isGenerating = false }
+        do {
+            let generated = try await api.generate()
+            address = generated.email
+            messages = []
+            verification = nil
+            lastRefreshed = nil
+            expiresAt = Date().addingTimeInterval(TimeInterval(generated.expiresIn))
+            persist()
+            startPolling()
+            await refresh()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func refresh(silent: Bool = false) async {
+        guard let address, !address.isEmpty else { return }
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        if !silent { errorMessage = nil }
+        defer {
+            isRefreshing = false
+            hasLoadedOnce = true
+        }
+        do {
+            let fetched = try await api.messages(for: address)
+            // Drop an error that was only about the previous attempt.
+            errorMessage = nil
+            messages = fetched
+            lastRefreshed = Date()
+            if let info = try? await api.verify(email: address) {
+                verification = info
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if !silent || messages.isEmpty {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func deleteInbox() async {
+        guard let address, !isDeleting else { return }
+        isDeleting = true
+        defer { isDeleting = false }
+        do {
+            _ = try await api.deleteInbox(email: address)
+            clearLocalState()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func dismissError() {
+        errorMessage = nil
+    }
+
+    func setAutoRefresh(_ enabled: Bool) {
+        guard enabled != autoRefreshEnabled else { return }
+        autoRefreshEnabled = enabled
+        defaults.set(enabled, forKey: Keys.autoRefresh)
+        if enabled {
+            startPolling()
+        } else {
+            stopPolling()
+        }
+    }
+
+    func setRefreshInterval(_ seconds: Double) {
+        let clamped = max(5, seconds)
+        guard clamped != refreshInterval else { return }
+        refreshInterval = clamped
+        defaults.set(clamped, forKey: Keys.interval)
+        if autoRefreshEnabled {
+            startPolling()
+        }
+    }
+
+    // MARK: - Polling
+
+    func startPolling() {
+        stopPolling()
+        guard autoRefreshEnabled, address != nil, !isExpired else { return }
+        let interval = max(5, refreshInterval)
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled else { return }
+                guard let self else { return }
+                await self.refresh(silent: true)
+            }
+        }
+    }
+
+    func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
+    // MARK: - Persistence
+
+    private func persist() {
+        defaults.set(address, forKey: Keys.address)
+        if let expiresAt {
+            defaults.set(expiresAt.timeIntervalSince1970, forKey: Keys.expiry)
+        } else {
+            defaults.removeObject(forKey: Keys.expiry)
+        }
+    }
+
+    private func clearLocalState() {
+        stopPolling()
+        address = nil
+        messages = []
+        verification = nil
+        expiresAt = nil
+        lastRefreshed = nil
+        errorMessage = nil
+        defaults.removeObject(forKey: Keys.address)
+        defaults.removeObject(forKey: Keys.expiry)
+    }
+}

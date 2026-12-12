@@ -1,0 +1,155 @@
+import SwiftUI
+import UIKit
+
+enum Theme {
+    /// A single warm gold accent for the whole app.
+    static let accent = Color(red: 0.93, green: 0.72, blue: 0.38)
+    static let accentDeep = Color(red: 0.32, green: 0.22, blue: 0.06)
+    static let hairline = Color.white.opacity(0.07)
+}
+
+enum Clipboard {
+    @discardableResult
+    static func copy(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        UIPasteboard.general.string = text
+        return true
+    }
+}
+
+// MARK: - Card surface
+
+struct CardSurface: ViewModifier {
+    var radius: CGFloat = 20
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemBackground))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(Theme.hairline, lineWidth: 1)
+                    }
+            }
+    }
+}
+
+extension View {
+    func cardSurface(radius: CGFloat = 20) -> some View {
+        modifier(CardSurface(radius: radius))
+    }
+
+    func glowCardSurface(radius: CGFloat = 24) -> some View {
+        modifier(GlowCardSurface(radius: radius))
+    }
+}
+
+/// A card with a faint gold wash in the top-left corner — used once, for the
+/// address card, so the accent reads as light rather than decoration.
+struct GlowCardSurface: ViewModifier {
+    var radius: CGFloat = 24
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemBackground))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Theme.accent.opacity(0.16),
+                                        Theme.accent.opacity(0.03),
+                                        Color.clear
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(Theme.hairline, lineWidth: 1)
+                    }
+            }
+    }
+}
+
+// MARK: - Small pieces
+
+struct AvatarView: View {
+    let name: String
+
+    private var initials: String {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = cleaned.split(whereSeparator: { $0 == " " || $0 == "." || $0 == "-" || $0 == "_" || $0 == "@" })
+        let letters = words.prefix(2).compactMap { $0.first }.map(String.init).joined()
+        if letters.isEmpty {
+            return "?"
+        }
+        return letters.uppercased()
+    }
+
+    var body: some View {
+        Text(initials)
+            .font(.system(.caption, design: .rounded).weight(.bold))
+            .foregroundStyle(Theme.accentDeep)
+            .frame(width: 38, height: 38)
+            .background {
+                Circle()
+                    .fill(
+                        LinearGradient(
+                            colors: [Theme.accent, Theme.accent.opacity(0.55)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+            .overlay {
+                Circle().strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+struct InfoBadge: View {
+    let text: String
+    let systemImage: String
+    var tint: Color = Theme.accent
+
+    var body: some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .foregroundStyle(tint)
+            .background(tint.opacity(0.15), in: .capsule)
+    }
+}
+
+struct FeatureRow: View {
+    let systemImage: String
+    let title: String
+    let detail: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.accent)
+                .frame(width: 26, height: 26)
+                .background(Theme.accent.opacity(0.12), in: .rect(cornerRadius: 8, style: .continuous))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
